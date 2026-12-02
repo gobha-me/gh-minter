@@ -1,0 +1,105 @@
+# Read-only CI. No packages/id-token/attestations write, no workflow_dispatch, no secrets, no network calls.
+# Workflow changes go through the workflow-file review path.
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  ci:
+    # Required check name: "ci". Offline only: no network, no secrets, no token, no GitHub calls.
+    name: ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Pins are digests, not tags
+        run: |
+          set -euo pipefail
+          # every FROM must be pinned by sha256 digest; every workflow 'uses:' by a 40-hex commit SHA
+          bad=$(grep -hE '^FROM ' Dockerfile | grep -vE '@sha256:[0-9a-f]{64}' || true)
+          [ -z "$bad" ] || { echo "unpinned FROM: $bad"; exit 1; }
+          # python:3.13-slim-bookworm, verified on Docker Hub 2026-12-02
+          grep -Eq '^FROM python@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3$' Dockerfile
+          bad=$(grep -hE '^\s*-?\s*uses:' .github/workflows/*.yml | grep -vE '@[0-9a-f]{40}( |$)' || true)
+          [ -z "$bad" ] || { echo "unpinned action: $bad"; exit 1; }
+      - name: Byte-compile and self-check
+        run: |
+          set -euo pipefail
+          python -m compileall -q ghminter
+          out=$(python -m ghminter --selfcheck-no-config)
+          [ "$out" = "REFUSED-NO-CONFIG" ]
+      - name: Keyed side never execs (AST lint)
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          # Only ghminter/unpacker.py may import an exec-capable module or call an exec-capable function.
+          # Dynamic code (eval/exec/compile/__import__/importlib) is refused in EVERY file. AST based, so
+          # spacing, comma imports, aliases, from-imports and string tricks do not matter.
+          import ast, glob, sys
+          EXEC_MODS = {"subprocess", "pty", "multiprocessing", "ctypes", "cffi", "pexpect", "sh", "plumbum",
+                       "commands", "popen2", "importlib", "runpy", "code", "pdb", "asyncio"}
+          OS_EXEC = {"system", "popen", "fork", "forkpty", "startfile", "dup2", "posix_spawn", "posix_spawnp"}
+          OS_PREFIX = ("exec", "spawn")
+          DYN = {"eval", "exec", "compile", "__import__"}
+          bad = []
+          def os_exec(n): return n in OS_EXEC or n.startswith(OS_PREFIX)
+          for path in sorted(glob.glob("ghminter/**/*.py", recursive=True)):
+              ok = path == "ghminter/unpacker.py"
+              tree = ast.parse(open(path, encoding="utf-8").read())
+              for n in ast.walk(tree):
+                  mods = []
+                  if isinstance(n, ast.Import): mods = [a.name.split(".")[0] for a in n.names]
+                  if isinstance(n, ast.ImportFrom):
+                      mods = [(n.module or "").split(".")[0]]
+                      if mods[0] in ("os", "posix") and any(os_exec(a.name) for a in n.names) and not ok:
+                          bad.append("%s:%d from-import of an os exec function" % (path, n.lineno))
+                  for m in mods:
+                      if m in EXEC_MODS and not ok: bad.append("%s:%d exec-capable module %s" % (path, n.lineno, m))
+                  if isinstance(n, ast.Call):
+                      f = n.func
+                      if isinstance(f, ast.Name) and f.id in DYN: bad.append("%s:%d dynamic code call %s" % (path, n.lineno, f.id))
+                      if isinstance(f, ast.Name) and f.id == "getattr" and not (len(n.args) >= 2 and isinstance(n.args[1], ast.Constant)):
+                          bad.append("%s:%d getattr with a computed name" % (path, n.lineno))
+                      if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id in ("os", "posix") and os_exec(f.attr) and not ok:
+                          bad.append("%s:%d os.%s outside unpacker.py" % (path, n.lineno, f.attr))
+          for b in bad: print("RED", b)
+          sys.exit(1 if bad else 0)
+          PY
+      - name: Unit tests (offline, stdlib only)
+        env:
+          GHMINTER_TEST_NO_NETWORK: "1"
+        run: |
+          set -euo pipefail
+          # The tests arrive by a separate PR from an independent session. Until then this step passes
+          # only inside a fixed grace period; after 2026-12-09 23:59:59 UTC a missing tests/ FAILS.
+          # An empty tests/ also fails (unittest discover exits 5 when it finds nothing).
+          if [ -d tests ]; then
+            python -m unittest discover -s tests -v
+          elif [ "$(date -u +%s)" -le 1796860799 ]; then
+            echo "no tests/ yet (C6): grace until 2026-12-09 23:59:59 UTC"
+          else
+            echo "tests/ missing after the grace period"; exit 1
+          fi
+      - name: Static audit (endpoint table)
+        run: |
+          set -euo pipefail
+          # Once tests/ exists the audit is REQUIRED and must run: no skip.
+          if [ -d tests ]; then
+            test -f tests/audit_endpoints.py || { echo "tests/ exists but tests/audit_endpoints.py is missing"; exit 1; }
+            python tests/audit_endpoints.py
+          elif [ "$(date -u +%s)" -le 1796860799 ]; then
+            echo "no tests/ yet (C6): grace until 2026-12-09 23:59:59 UTC"
+          else
+            echo "tests/ missing after the grace period"; exit 1
+          fi

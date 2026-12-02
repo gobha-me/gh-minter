@@ -1,0 +1,4 @@
+# Allowlist: only the package is copied. Everything else is ignored.
+*
+!ghminter/
+!ghminter/**

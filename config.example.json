@@ -1,0 +1,21 @@
+{
+  "_comment": "Placeholders only. The real file is supplied at deploy time and is never committed or baked into the image. Owner and token permissions are constants in code; this file can only ADD refusals and TIGHTEN caps, and a file that sets owner, permissions or an unknown key fails start-up.",
+  "app_id": "<numeric app id>",
+  "installation_id": "<numeric installation id>",
+  "repo_allowlist": ["<repo-name>"],
+  "lane_ids": ["<lane-id>"],
+  "lane_bearer_sha256": ["<64 hex: sha256 of the lane bearer, never the bearer>"],
+  "refuse_paths_ci": ["^\\.github(/|$)", "(^|/)CODEOWNERS$"],
+  "refuse_test_paths_ci": ["(^|/)tests?(/|$)"],
+  "refuse_harness_paths_ci": ["^scripts/run_tests\\.sh$"],
+  "refuse_identities": ["<lowercase substring of an identity to refuse>"],
+  "max_bundle_bytes": 5242880,
+  "max_commits": 50,
+  "max_changed_files": 200,
+  "max_body_bytes": 8192,
+  "request_timeout_s": 240,
+  "rate_limit_per_hour": 6,
+  "max_inflight": 1,
+  "revoke_verify_tries": 5,
+  "revoke_verify_delay_s": 2
+}
