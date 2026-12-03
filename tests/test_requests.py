@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 from pathlib import Path
@@ -13,7 +14,7 @@ from ghminter.policy import Refuse
 from known_failures import known_red
 from support import (
     API, BRANCH, CREDS, IDENT, JWT, OTHER, PERMS, PROJECT, REPO, RID, TOKEN, TRAILER,
-    PlanFixture, StubGitHub, b64, bundle_header, cfg, meta,
+    PlanFixture, StubGitHub, b64, bundle_header, cfg, meta, oid,
 )
 
 
@@ -141,6 +142,80 @@ class RequestTests(unittest.TestCase):
         self.fixture = PlanFixture().add({"a.txt": b"a" * 600, "b.txt": b"b" * 600})
         self.refused("too_many_files", settings=cfg(max_changed_files=1))
         self.refused("blob_size", settings=cfg(max_bundle_bytes=1024))
+
+    def test_T24_real_commit_and_changed_file_caps(self):
+        self.assertEqual((constants.MAX_COMMITS, constants.MAX_FILES), (50, 200))
+        for commits, extra_change, refusal in (
+            (50, False, None), (51, False, "commit_count"), (50, True, "too_many_files"),
+        ):
+            with self.subTest(commits=commits, changed_files=4 * commits + extra_change):
+                self.fixture = PlanFixture()
+                for revision in range(commits):
+                    files = {
+                        f"src/item-{index}.txt": f"revision {revision}, file {index}\n".encode()
+                        for index in range(4)
+                    }
+                    if extra_change and revision == commits - 1:
+                        files["src/extra.txt"] = b"one extra change"
+                    self.fixture.add(files)
+                api = StubGitHub(self.fixture.base)
+                if refusal:
+                    self.refused(refusal, api=api)
+                    self.assertEqual(api.writes, [])
+                else:
+                    result = self.fixture.run(self.root, api=api)
+                    self.assertEqual(result["head_sha"], self.fixture.tip)
+                    self.assertEqual(sum(path == PROJECT + "/git/commits" for _, path, _, _ in api.writes), 50)
+                    self.assertEqual(api.writes[-2][3]["sha"], self.fixture.tip)
+
+    def test_T25_twenty_varied_commits_preserve_every_object_id(self):
+        fixture = PlanFixture({"old.txt": b"rename me", "delete.txt": b"retire me"})
+        files = {"moved.txt": b"rename me", "delete.txt": b"retire me"}
+        fixture.add(files)
+        del files["delete.txt"]
+        fixture.add(files)
+        files["bin/demo"] = ("100755", b"fixture executable\n")
+        fixture.add(files)
+        files["bin/tools/demo"] = files.pop("bin/demo")
+        fixture.add(files)
+        files["docs/日本語/café.txt"] = "résumé\n".encode()
+        fixture.add(files, message=f"Déjà vu — 日本語\n\n{TRAILER}\n")
+        fixture.add(files, message=f"{TRAILER}\n")
+        for revision in range(6, 20):
+            files[f"src/group-{revision % 3}/entry.txt"] = f"revision {revision}\n".encode()
+            fixture.add(files, message=f"Révision {revision}\n\n{TRAILER}",
+                        author_date=f"{1700000000 + revision} +0530",
+                        commit_date=f"{1700000000 + 2 * revision} -0730")
+
+        api = StubGitHub(fixture.base)
+        with patch.object(api, "object_sha", wraps=api.object_sha) as returned_oid:
+            result = fixture.run(self.root, api=api)
+        expected_commits = [oid("commit", base64.b64decode(item["raw_b64"])) for item in fixture.commits]
+        self.assertEqual(len(expected_commits), 20)
+        actual_commits = []
+        for call in returned_oid.call_args_list:
+            kind, body = call.args
+            actual = api.object_sha(kind, body)
+            if kind == "commit":
+                actual_commits.append(actual)
+            elif kind == "tree":
+                self.assertIn(actual, fixture.trees)
+            else:
+                self.assertIn(actual, fixture.blobs)
+        self.assertEqual(actual_commits, expected_commits)
+        self.assertEqual(result["head_sha"], expected_commits[-1])
+        self.assertEqual(api.writes[-2][3], {"ref": "refs/heads/" + BRANCH, "sha": expected_commits[-1]})
+
+    def test_T25_mode_flip_and_empty_message_refuse_before_replay(self):
+        for fixture, refusal in (
+            (PlanFixture({"tool": b"fixture"}).add({"tool": ("100755", b"fixture")}), "mode_flip"),
+            (PlanFixture().add({"src/entry.txt": b"fixture"}, message=""), "attribution"),
+        ):
+            with self.subTest(refusal=refusal):
+                self.fixture = fixture
+                api = StubGitHub(fixture.base)
+                self.refused(refusal, api=api)
+                self.assertEqual(api.writes, [])
 
     def test_public_repo_state_is_required_before_handoff_or_mint(self):
         for state in ({"archived": True}, {"private": True}, {"owner": {"login": "another-owner"}}):
