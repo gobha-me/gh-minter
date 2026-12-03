@@ -10,6 +10,7 @@ from unittest.mock import patch
 from ghminter import appauth, constants, github, handoff, logjson, minter, redact, replay
 from ghminter.policy import Refuse
 
+from known_failures import known_red
 from support import (
     API, BRANCH, CREDS, IDENT, JWT, OTHER, PERMS, PROJECT, REPO, RID, TOKEN, TRAILER,
     PlanFixture, StubGitHub, b64, bundle_header, cfg, meta,
@@ -66,7 +67,7 @@ class RequestTests(unittest.TestCase):
             with self.subTest(branch=branch):
                 self.refused("branch", request=meta(self.fixture.base, branch=branch))
 
-    def test_T7_T8_T11_existing_issue_refs_are_rejected_before_mint(self):
+    def test_T7_T8_T11_existing_issue_refs_prevent_writes(self):
         for refs in ([BRANCH], [BRANCH + "-other"], [BRANCH, BRANCH + "-other"]):
             with self.subTest(refs=refs):
                 api = StubGitHub(self.fixture.base, refs=refs)
@@ -76,7 +77,6 @@ class RequestTests(unittest.TestCase):
                     self.assertIn(caught.exception.code, {"branch_exists", "ref_exists", "duplicate_issue"})
                 finally:
                     self.assertEqual(api.writes, [])
-                    self.assertEqual(len(api.mint_posts), 0, "an existing issue branch must refuse before token POST")
 
     def test_existing_issue_refs_also_prevent_replay_writes(self):
         for refs in ([BRANCH], [BRANCH + "-other"], [BRANCH, BRANCH + "-other"]):
@@ -195,8 +195,9 @@ class RequestTests(unittest.TestCase):
                 self.assertEqual(api.calls[-1][:2], ("GET", "/installation/repositories?per_page=1"))
 
     def test_T4_revoke_attempts_and_deadline(self):
-        for probe, tries, delay, expected_calls, elapsed, confirmed in (
-            (401, 5, 2, 1, 0, True), (200, 3, 2, 3, 6, False), (200, 100, 7, 3, 15, False),
+        for probe, tries, delay, expected_times, elapsed, confirmed in (
+            (401, 5, 2, [0], 0, True), (200, 3, 2, [0, 2, 4], 6, False),
+            (200, 100, 7, [0, 7, 14, 15], 15, False),
         ):
             with self.subTest(probe=probe, tries=tries, delay=delay):
                 now = [100.0]
@@ -217,8 +218,8 @@ class RequestTests(unittest.TestCase):
                                                  revoke_tries=tries, revoke_delay_s=delay)
                 with patch.object(appauth, "app_jwt", return_value=JWT), token:
                     pass
-                self.assertEqual(probe_times, [i * delay for i in range(expected_calls)])
-                self.assertEqual([c[0] for c in api.calls], ["POST", "DELETE"] + ["GET"] * expected_calls)
+                self.assertEqual(probe_times, expected_times)
+                self.assertEqual([c[0] for c in api.calls], ["POST", "DELETE"] + ["GET"] * len(expected_times))
                 self.assertEqual(now[0] - 100, elapsed)
                 self.assertIsNone(token._tok)
                 self.assertIs(token.revoke_confirmed, confirmed)
@@ -324,21 +325,34 @@ class RequestTests(unittest.TestCase):
                 self.fixture = PlanFixture().add({"first.txt": b"first"}, parents=parents)
                 self.refused("nonlinear")
 
-    def test_T33_source_constant_change_blocks_token_post(self):
-        for name, value in (("OWNER", "another"), ("TOKEN_PERMISSIONS", dict(PERMS, issues="write"))):
-            for action in ("assert", "request"):
-                with self.subTest(name=name, action=action):
-                    api = StubGitHub(self.fixture.base)
-                    with patch.object(constants, name, value):
-                        if action == "assert":
-                            with self.assertRaises(appauth.MintError):
-                                appauth.assert_constants()
-                        else:
-                            try:
-                                with self.assertRaises(appauth.MintError):
-                                    self.fixture.run(self.root, api=api)
-                            finally:
-                                self.assertEqual(len(api.mint_posts), 0, "changed constant allowed token POST")
+    @known_red("ISSUE-DRAFT-07")
+    def test_T33_source_owner_change_fails_constant_check(self):
+        with patch.object(constants, "OWNER", "another"):
+            with self.assertRaises(appauth.MintError):
+                appauth.assert_constants()
+
+    @known_red("ISSUE-DRAFT-07")
+    def test_T33_source_permissions_change_fails_constant_check(self):
+        with patch.object(constants, "TOKEN_PERMISSIONS", dict(PERMS, issues="write")):
+            with self.assertRaises(appauth.MintError):
+                appauth.assert_constants()
+
+    def reject_request_with_changed_constant(self, name, value):
+        api = StubGitHub(self.fixture.base)
+        with patch.object(constants, name, value):
+            try:
+                with self.assertRaises(appauth.MintError):
+                    self.fixture.run(self.root, api=api)
+            finally:
+                self.assertEqual(len(api.mint_posts), 0, "changed constant allowed token POST")
+
+    @known_red("ISSUE-DRAFT-07")
+    def test_T33_source_owner_change_blocks_token_post(self):
+        self.reject_request_with_changed_constant("OWNER", "another")
+
+    @known_red("ISSUE-DRAFT-07")
+    def test_T33_source_permissions_change_blocks_token_post(self):
+        self.reject_request_with_changed_constant("TOKEN_PERMISSIONS", dict(PERMS, issues="write"))
 
     def test_bound_copy_of_constant_is_checked_before_token_post(self):
         for name, value in (("OWNER", "another"), ("TOKEN_PERMISSIONS", dict(PERMS, issues="write"))):

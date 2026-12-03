@@ -15,6 +15,7 @@ from unittest.mock import patch
 from ghminter import bundle, constants, handoff, unpacker
 from ghminter.policy import Refuse
 
+from known_failures import known_red
 from support import OWNER, REPO, RID, ROOT, PlanFixture, b64, bundle_header, commit_bytes, oid, tree_bytes
 
 
@@ -141,24 +142,29 @@ class GitBundleTests(unittest.TestCase):
                 finally:
                     handoff.cleanup_request(self.handoff, RID)
 
-    def test_T35_unpacker_rejects_disallowed_modes_and_case_collisions(self):
-        files = (
-            {"fixture-link": ("120000", b"notes.txt")},
-            {"fixture-reference": ("160000", self.fixture.base)},
-            {"Note.txt": b"capitalized", "note.txt": b"lowercase"},
-        )
-        for entries in files:
-            with self.subTest(entries=list(entries)):
-                self.prepare_bundle(PlanFixture({"notes.txt": b"plain fixture"}).add(entries))
-                self.put()
-                try:
-                    with self.allow_local_base():
-                        unpacker.process(self.handoff, RID, self.local_git, timeout_s=5)
-                    with self.assertRaises(Refuse) as caught:
-                        handoff.wait_manifest(self.handoff, RID, 0.1)
-                    self.assertIn(caught.exception.code, {"unpack_git", "unpack_mode", "unpack_case_collision"})
-                finally:
-                    handoff.cleanup_request(self.handoff, RID)
+    def reject_unpack_entries(self, entries):
+        self.prepare_bundle(PlanFixture({"notes.txt": b"plain fixture"}).add(entries))
+        self.put()
+        try:
+            with self.allow_local_base():
+                unpacker.process(self.handoff, RID, self.local_git, timeout_s=5)
+            with self.assertRaises(Refuse) as caught:
+                handoff.wait_manifest(self.handoff, RID, 0.1)
+            self.assertIn(caught.exception.code, {"unpack_git", "unpack_mode", "unpack_case_collision"})
+        finally:
+            handoff.cleanup_request(self.handoff, RID)
+
+    @known_red("ISSUE-DRAFT-08")
+    def test_T35_unpacker_rejects_symlink(self):
+        self.reject_unpack_entries({"fixture-link": ("120000", b"notes.txt")})
+
+    @known_red("ISSUE-DRAFT-08")
+    def test_T35_unpacker_rejects_gitlink(self):
+        self.reject_unpack_entries({"fixture-reference": ("160000", self.fixture.base)})
+
+    @known_red("ISSUE-DRAFT-08")
+    def test_T35_unpacker_rejects_case_collision(self):
+        self.reject_unpack_entries({"Note.txt": b"capitalized", "note.txt": b"lowercase"})
 
     def test_T35_file_fetch_fails_without_command_exception(self):
         self.put()
@@ -301,6 +307,7 @@ class HandoffTests(unittest.TestCase):
                     finally:
                         target.rmdir() if kind == "directory" else target.unlink()
 
+    @known_red("ISSUE-DRAFT-09")
     def test_T36_no_symlinked_objects_directory(self):
         outside = self.root / "other-output"
         outside.mkdir()

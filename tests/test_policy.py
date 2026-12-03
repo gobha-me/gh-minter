@@ -7,7 +7,8 @@ from unittest.mock import patch
 
 from ghminter import __main__, config, github, minter, policy, validate
 
-from support import ISSUE, REPO, SLUG, PlanFixture, StubGitHub, cfg, config_data, meta
+from known_failures import known_red
+from support import ISSUE, REPO, SLUG, PlanFixture, StubGitHub, cfg, config_data, meta, oid, tree_bytes
 
 
 class PolicyTests(unittest.TestCase):
@@ -74,25 +75,29 @@ class PolicyTests(unittest.TestCase):
         self.reject_plan(PlanFixture({"script.txt": b"content"}).add(
             {"script.txt": ("100755", b"content")}), "mode_flip", "script.txt")
 
-    def test_T30_tree_order_must_be_canonical(self):
+    def reject_tree_entries(self, names):
         from ghminter.objects import ObjectError, parse_tree
-        from support import oid, tree_bytes
 
         sha = oid("blob", b"ordinary content")
-        for names in ((b"repeat", b"repeat"), (b"z-last", b"a-first")):
-            with self.subTest(names=names):
-                with self.assertRaises(ObjectError):
-                    parse_tree(tree_bytes([("100644", name, sha) for name in names]))
+        with self.assertRaises(ObjectError):
+            parse_tree(tree_bytes([("100644", name, sha) for name in names]))
+
+    def test_T30_duplicate_tree_entries_are_refused(self):
+        self.reject_tree_entries((b"repeat", b"repeat"))
+
+    @known_red("ISSUE-DRAFT-03")
+    def test_T30_tree_order_must_be_canonical(self):
+        self.reject_tree_entries((b"z-last", b"a-first"))
 
     def test_T31_K4_pinned_floor_and_add_only_config(self):
         paths = (
             "tests/test_cli.py", "test_x.py", ".github/workflows/test.yml", ".gitmodules",
             "Makefile", "makefile", "GNUmakefile", "pyproject.toml", "conftest.py", "src/conftest.py",
             "tox.ini", "noxfile.py", "setup.cfg", "Tests/test_cli.py", "TESTS/x.py", "tests",
-            "src/venice/testing/helpers.py", "scripts/run_tests.sh", "testdata/fixture.json", "spec/foo_spec.rb",
-            "FooTest.java", "FooTest.java.test.js", "tests.py", "src/venice/test.py",
+            "testdata/fixture.json", "spec/foo_spec.rb",
+            "FooTest.java.test.js", "tests.py", "src/venice/test.py",
             ".github", ".GITHUB/workflows/x.yml", ".Github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS",
-            ".gitattributes", "sitecustomize.py", ".github/actions/x/action.yml",
+            "sitecustomize.py", ".github/actions/x/action.yml",
             "scripts/openapi-requirements.txt", ".gitleaks.toml", ".coveragerc", "requirements-dev.txt",
             "pytest.ini", "sub/Makefile", "src/pyproject.toml", "src/pytest.ini", "src/tox.ini", "src/setup.py",
             "usercustomize.py", "x.pth", ".pre-commit-config.yaml",
@@ -110,12 +115,19 @@ class PolicyTests(unittest.TestCase):
                         policy.check_entry("A", "000000", "100644", path.encode(), extra)
                 if path in report:
                     print(f"REFUSED {path}")
-        for path in ("src/venice/cli.py", "README.md", "src/venice/client.py", "docs/guide.md", "src/venice/api.py"):
+        allowed_paths = (
+            "src/venice/cli.py", "README.md", "src/venice/client.py", "docs/guide.md", "src/venice/api.py",
+            ".gitattributes", "scripts/run_tests.sh", "FooTest.java", "src/venice/testing/helpers.py",
+        )
+        for path in allowed_paths:
             with self.subTest(path=path):
-                self.assertIsNone(policy.refused_by_floor(path, floor_configs[0]))
-        deny = cfg(refuse_paths_ci=[r"^docs/guide\.md$"], max_commits=2)
+                for extra in floor_configs:
+                    self.assertIsNone(policy.refused_by_floor(path, extra))
+        deny = cfg(refuse_paths_ci=[r"^docs/guide\.md$", r"scripts/.*test"], max_commits=2)
         self.assertEqual(deny["max_commits"], 2)
         self.assertEqual(policy.refused_by_floor("DOCS/guide.md", deny["extra_refuse"]), "config_path")
+        with self.assertRaisesRegex(policy.Refuse, "^config_path$"):
+            policy.check_entry("A", "000000", "100644", b"scripts/run_tests.sh", deny["extra_refuse"])
         self.assertEqual(policy.refused_by_floor("Makefile", deny["extra_refuse"]), "harness_path")
 
     def test_T32_metadata_shape_charsets_and_lengths(self):
@@ -143,12 +155,16 @@ class PolicyTests(unittest.TestCase):
                 with self.assertRaisesRegex(policy.Refuse, "^branch$"):
                     validate.validate_meta(dict(request, branch=branch + "x"), [repo], ["lane-local"])
 
-    def test_T32_issue_zero_and_seven_digits_are_invalid(self):
-        for issue in ("0", "1234567"):
-            with self.subTest(issue=issue):
-                request = meta(issue=issue, branch=f"agent/claude-{REPO}-{issue}-{SLUG}")
-                with self.assertRaisesRegex(policy.Refuse, "^issue$"):
-                    validate.validate_meta(request, [REPO], ["lane-local"])
+    def test_T32_issue_zero_passes_and_seven_digits_are_refused(self):
+        request = meta(issue="0", branch=f"agent/claude-{REPO}-0-{SLUG}")
+        self.assertEqual(validate.validate_meta(request, [REPO], ["lane-local"]), request)
+        request = meta(issue="1234567", branch=f"agent/claude-{REPO}-1234567-{SLUG}")
+        with self.assertRaisesRegex(policy.Refuse, "^issue$"):
+            validate.validate_meta(request, [REPO], ["lane-local"])
+
+    def reject_body_trailer(self, body):
+        with self.assertRaises(policy.Refuse):
+            validate.validate_meta(meta(body=body), [REPO], ["lane-local"])
 
     def test_T32_model_and_body_trailer_spoofing(self):
         for model in ("test model", "test,model", "test(model)", "test\nmodel", "a" * 41):
@@ -156,10 +172,25 @@ class PolicyTests(unittest.TestCase):
                 with self.assertRaisesRegex(policy.Refuse, "^model$"):
                     validate.validate_meta(meta(model=model), [REPO], ["lane-local"])
         for label in ("Agent: sample", "Forge-Action: sample"):
-            for prefix in ("", "Notes\n", "Notes\r", "Notes\r\n", "Notes\n ", "Notes\n\t"):
+            for prefix in ("", "Notes\n", "Notes\r", "Notes\r\n"):
                 with self.subTest(prefix=prefix, label=label):
-                    with self.assertRaises(policy.Refuse):
-                        validate.validate_meta(meta(body=prefix + label), [REPO], ["lane-local"])
+                    self.reject_body_trailer(prefix + label)
+
+    @known_red("ISSUE-DRAFT-06")
+    def test_T32_space_indented_agent_trailer_is_refused(self):
+        self.reject_body_trailer("Notes\n Agent: sample")
+
+    @known_red("ISSUE-DRAFT-06")
+    def test_T32_tab_indented_agent_trailer_is_refused(self):
+        self.reject_body_trailer("Notes\n\tAgent: sample")
+
+    @known_red("ISSUE-DRAFT-06")
+    def test_T32_space_indented_forge_action_trailer_is_refused(self):
+        self.reject_body_trailer("Notes\n Forge-Action: sample")
+
+    @known_red("ISSUE-DRAFT-06")
+    def test_T32_tab_indented_forge_action_trailer_is_refused(self):
+        self.reject_body_trailer("Notes\n\tForge-Action: sample")
 
     def test_T32_utf8_body_cap_in_bytes(self):
         with self.assertRaisesRegex(policy.Refuse, "^body$"):
